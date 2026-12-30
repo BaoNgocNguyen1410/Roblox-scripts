@@ -1,0 +1,1268 @@
+-- Services
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local PathfindingService = game:GetService("PathfindingService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local Camera = Workspace.CurrentCamera
+
+-- ==========================================
+-- STATE ARCHITECTURE & CACHING
+-- ==========================================
+local farming = false
+local farmThread = nil
+local activeWalkTween = nil
+local originalLocation = nil 
+local defaultHipHeight = nil
+
+local noWildEncounters = false
+local noTrainerBattles = false
+local useTweenMovement = true -- Toggle between Tween and Pathfind Walk
+local noclipEnabled = false
+local wallClimbEnabled = false
+local flyEnabled = false
+local highJumpEnabled = false
+local longJumpEnabled = false
+local customJumpGuiEnabled = false
+local dialogueSpeedEnabled = false
+local routeEspEnabled = false
+
+-- ESP State (NPC)
+local npcEspEnabled = false
+local npcChamsEnabled = false
+local npcBoxEnabled = false
+local npcLineEnabled = false
+local npcInfoEnabled = false
+local npcDrawings = {}
+
+-- ESP State (Players)
+local playerEspEnabled = false
+local playerChamsEnabled = false
+local playerBoxEnabled = false
+local playerLineEnabled = false
+local playerInfoEnabled = false
+local playerDrawings = {}
+
+-- ESP State (Locations: Pokecenter)
+local pokecenterDrawingLine = Drawing.new("Line")
+pokecenterDrawingLine.Visible = false
+pokecenterDrawingLine.Thickness = 1.0
+pokecenterDrawingLine.Color = Color3.fromRGB(50, 255, 50)
+
+local pokecenterDrawingText = Drawing.new("Text")
+pokecenterDrawingText.Visible = false
+pokecenterDrawingText.Size = 13
+pokecenterDrawingText.Center = true
+pokecenterDrawingText.Outline = true
+pokecenterDrawingText.Color = Color3.fromRGB(255, 255, 255)
+
+local currentCFrameSpeed = 0 
+local maxCFrameSpeed = 100
+local longJumpPower = 50 
+local currentDialogueSpeed = 10000 
+
+local storedParts = {}
+local dialogueConnections = {}
+
+-- Isolation Storage Vault for Grass Objects
+local localCache = Instance.new("Folder")
+localCache.Name = "UtilityIsolationCache"
+localCache.Parent = game:GetService("CoreGui")
+
+-- ==========================================
+-- CUSTOM SCREEN JUMP BUTTON CREATION
+-- ==========================================
+local jumpScreenGui = Instance.new("ScreenGui")
+jumpScreenGui.Name = "CustomJumpButtonGui"
+jumpScreenGui.ResetOnSpawn = false
+jumpScreenGui.Enabled = false
+jumpScreenGui.Parent = playerGui
+
+local jumpButton = Instance.new("TextButton")
+jumpButton.Name = "JumpButton"
+jumpButton.Size = UDim2.new(0, 70, 0, 70)
+jumpButton.Position = UDim2.new(1, -90, 1, -160)
+jumpButton.AnchorPoint = Vector2.new(0, 0)
+jumpButton.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+jumpButton.BackgroundTransparency = 0.3
+jumpButton.Text = "JUMP"
+jumpButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+jumpButton.TextSize = 16
+jumpButton.Font = Enum.Font.GothamBold
+jumpButton.Parent = jumpScreenGui
+
+local uiCorner = Instance.new("UICorner")
+uiCorner.CornerRadius = UDim.new(1, 0)
+uiCorner.Parent = jumpButton
+
+local uiStroke = Instance.new("UIStroke")
+uiStroke.Color = Color3.fromRGB(50, 255, 50)
+uiStroke.Thickness = 2.5
+uiStroke.Parent = jumpButton
+
+local triggerCustomJump = false
+jumpButton.MouseButton1Click:Connect(function()
+	triggerCustomJump = true
+end)
+
+-- ==========================================
+-- LOW-LEVEL DIALOGUE HOOKING
+-- ==========================================
+local oldTaskWait = nil
+local oldWait = nil
+
+if hookfunction then
+	pcall(function()
+		oldTaskWait = hookfunction(task.wait, function(duration)
+			local t = tonumber(duration) or 0
+			if dialogueSpeedEnabled and t >= 0.001 and t <= 0.1 then
+				local ratio = currentDialogueSpeed / 100
+				if ratio >= 1 then return oldTaskWait(0)
+				elseif ratio <= 0 then return oldTaskWait(t)
+				else return oldTaskWait(t / ratio) end
+			end
+			return oldTaskWait(duration)
+		end)
+	end)
+
+	pcall(function()
+		oldWait = hookfunction(wait, function(duration)
+			local t = tonumber(duration) or 0
+			if dialogueSpeedEnabled and t >= 0.001 and t <= 0.1 then
+				local ratio = currentDialogueSpeed / 100
+				if ratio >= 1 then return oldWait(0)
+				elseif ratio <= 0 then return oldWait(t)
+				else return oldWait(t / ratio) end
+			end
+			return oldWait(duration)
+		end)
+	end)
+end
+
+-- ==========================================
+-- RAYFIELD UI INITIALIZATION
+-- ==========================================
+local Rayfield = loadstring(game:HttpGet('https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua'))()
+
+local Window = Rayfield:CreateWindow({
+    Name = "Brick Bronze Ultimate ESP & Utility Suite",
+    LoadingTitle = "Pokédex Hardware Initializing...",
+    LoadingSubtitle = "by Luckyday999Official",
+    ConfigurationSaving = {
+        Enabled = false,
+        FolderName = nil,
+        FileName = "BrickBronzeConfig"
+    },
+    Discord = {
+        Enabled = false,
+        Invite = "noinvitelink",
+        RememberJoins = true
+    },
+    KeySystem = false
+})
+
+local MainTab = Window:CreateTab("Automation & Teleport", 4483362458)
+local MovementTab = Window:CreateTab("Movement Matrix", 4483345998)
+local UtilityTab = Window:CreateTab("World & Dialogue", 4483345998)
+local NpcEspTab = Window:CreateTab("NPC ESP", 4483345998)
+local PlayerEspTab = Window:CreateTab("Player ESP", 4483345998)
+
+-- ==========================================
+-- PHYSICS & PIPELINE AUTOMATION SUB-ROUTINES
+-- ==========================================
+
+local function getGrassParts()
+	local validGrass = {}
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	for _, obj in pairs(workspace:GetDescendants()) do
+		if obj:IsA("BasePart") then
+			local nameLower = string.lower(obj.Name)
+			local parentLower = (obj.Parent and obj.Parent.Name) and string.lower(obj.Parent.Name) or ""
+			
+			local isMatch = (string.find(nameLower, "grass") or string.find(nameLower, "encounter") or string.find(parentLower, "grass"))
+			if isMatch and obj.Size.Magnitude > 0 then
+				local sizeY = obj.Size.Y
+				local isWaistHigh = (sizeY >= 0.8 and sizeY <= 4.5)
+
+				if isWaistHigh then
+					raycastParams.FilterDescendantsInstances = {obj, localCache}
+					local upwardRay = workspace:Raycast(obj.Position, Vector3.new(0, 20, 0), raycastParams)
+					
+					local underTree = false
+					if upwardRay and upwardRay.Instance then
+						local hitName = string.lower(upwardRay.Instance.Name)
+						local hitParent = upwardRay.Instance.Parent and string.lower(upwardRay.Instance.Parent.Name) or ""
+						if string.find(hitName, "tree") or string.find(hitName, "branch") or string.find(hitName, "leaf") or string.find(hitParent, "tree") or string.find(hitParent, "forest") then
+							underTree = true
+						end
+					end
+
+					if not underTree then
+						table.insert(validGrass, obj)
+					end
+				end
+			end
+		end
+	end
+	return validGrass
+end
+
+local function getClosestGrass(grassList, currentRoot)
+	local closestPart = nil
+	local shortestDistance = math.huge
+	for _, part in ipairs(grassList) do
+		local distance = (part.Position - currentRoot.Position).Magnitude
+		if distance < shortestDistance then
+			shortestDistance = distance
+			closestPart = part
+		end
+	end
+	return closestPart
+end
+
+local function getRandomGrassPoint(part)
+	local size = part.Size
+	local cframe = part.CFrame
+	local randX = (math.random() - 0.5) * (size.X * 0.75)
+	local randZ = (math.random() - 0.5) * (size.Z * 0.75)
+	return (cframe * CFrame.new(randX, 0, randZ)).Position
+end
+
+local function getBattleGui()
+	for _, gui in pairs(playerGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and (string.find(string.lower(gui.Name), "battle")) then
+			return gui
+		end
+	end
+	return nil
+end
+
+local function applyGrassFilters()
+	for _, obj in pairs(workspace:GetDescendants()) do
+		if obj:IsA("BasePart") and obj:IsDescendantOf(workspace) then
+			local nameLower = string.lower(obj.Name)
+			local parentLower = (obj.Parent and obj.Parent.Name) and string.lower(obj.Parent.Name) or ""
+			local isWildGrass = (string.find(nameLower, "grass") or string.find(nameLower, "encounter") or string.find(nameLower, "wild") or string.find(nameLower, "patch") or string.find(parentLower, "grass") or string.find(parentLower, "tallgrass"))
+			
+			if isWildGrass and noWildEncounters then
+				storedParts[obj] = obj.Parent
+				obj.Parent = localCache
+			end
+		end
+	end
+end
+
+local function restoreGrassFilters()
+	for obj, originalParent in pairs(storedParts) do
+		if obj and not noWildEncounters then
+			pcall(function()
+				if originalParent and originalParent:IsDescendantOf(game) then
+					obj.Parent = originalParent
+				else
+					obj:Destroy()
+				end
+			end)
+			storedParts[obj] = nil
+		end
+	end
+end
+
+local function teleportWorldItems()
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	
+	local itemsFound = 0
+	for _, obj in pairs(workspace:GetDescendants()) do
+		if (obj:IsA("BasePart") or obj:IsA("Model")) and not obj:IsDescendantOf(char) and not obj:IsDescendantOf(localCache) then
+			local nameLower = string.lower(obj.Name)
+			if (string.find(nameLower, "ball") or string.find(nameLower, "item") or string.find(nameLower, "tm") or string.find(nameLower, "hidden") or string.find(nameLower, "pickup")) then
+				if not obj:FindFirstChildOfClass("Humanoid") and obj.Name ~= "Baseplate" and obj.Name ~= "Terrain" then
+					pcall(function()
+						if obj:IsA("Model") then obj:PivotTo(hrp.CFrame + Vector3.new(0, 1.5, 0))
+						elseif obj:IsA("BasePart") then obj.CFrame = hrp.CFrame + Vector3.new(0, 1.5, 0) end
+						itemsFound = itemsFound + 1
+					end)
+				end
+			end
+		end
+	end
+	
+	Rayfield:Notify({
+		Title = "Item Fetcher",
+		Content = "Successfully fetched " .. tostring(itemsFound) .. " world items to your position!",
+		Duration = 3,
+		Image = 4483362458,
+	})
+end
+
+local function getClosestPokecenter()
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return nil end
+
+	local bestTargetPos = nil
+	local shortestDist = math.huge
+
+	for _, obj in pairs(Workspace:GetDescendants()) do
+		if (obj:IsA("BasePart") or obj:IsA("Model")) and not obj:IsDescendantOf(char) and not obj:IsDescendantOf(localCache) then
+			local nameLower = string.lower(obj.Name)
+			local parentLower = (obj.Parent and obj.Parent.Name) and string.lower(obj.Parent.Name) or ""
+			
+			local isPokecenter = string.find(nameLower, "pokecenter") or string.find(nameLower, "pokemoncenter") or string.find(nameLower, "center") or string.find(nameLower, "healing") or string.find(nameLower, "hospital") or
+								 string.find(parentLower, "pokecenter") or string.find(parentLower, "pokemoncenter") or string.find(parentLower, "center")
+			
+			if isPokecenter then
+				local pos = obj:IsA("Model") and obj:GetPivot().Position or obj.Position
+				local dist = (pos - hrp.Position).Magnitude
+				if dist < shortestDist then
+					shortestDist = dist
+					bestTargetPos = pos
+				end
+			end
+		end
+	end
+	return bestTargetPos, shortestDist
+end
+
+-- ==========================================
+-- COGNITIVE SNIPER LOGIC PIPELINE
+-- ==========================================
+local function startHunting()
+	while farming do
+		local battleGui = getBattleGui()
+		local character = player.Character
+		local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		
+		if battleGui then
+			if activeWalkTween then 
+				activeWalkTween:Cancel() 
+				activeWalkTween = nil
+			end 
+			
+			local ultraRareEncounter = false
+			local runButtonExists = false
+			
+			for _, child in pairs(battleGui:GetDescendants()) do
+				if child:IsA("TextLabel") and child.Visible then
+					local textLower = string.lower(child.Text)
+					if string.find(textLower, "shiny") or string.find(textLower, "legendary") then
+						ultraRareEncounter = true
+					end
+				end
+				if child:IsA("TextButton") and (string.lower(child.Text) == "run" or string.lower(child.Name) == "run") then
+					runButtonExists = child.Visible
+				end
+			end
+			
+			if ultraRareEncounter then
+				farming = false
+				Rayfield:Notify({
+					Title = "⚠ RARE ENCOUNTER DETECTED",
+					Content = "Shiny or Legendary found! Sniper halted.",
+					Duration = 10,
+					Image = 4483362458,
+				})
+				break
+			elseif runButtonExists then
+				if humanoid and humanoid.Health > 0 then
+					humanoid.Health = 0
+					task.wait(2.5)
+				end
+			end
+		else
+			if rootPart and humanoid and humanoid.Health > 0 then
+				local availableGrass = getGrassParts()
+				local nearestGrass = getClosestGrass(availableGrass, rootPart)
+				
+				if nearestGrass then
+					local randomPoint = getRandomGrassPoint(nearestGrass)
+					local targetPosition = Vector3.new(randomPoint.X, rootPart.Position.Y, randomPoint.Z)
+					
+					if useTweenMovement then
+						-- Smooth CFrame Direct Tween Movement
+						local distance = (rootPart.Position - targetPosition).Magnitude
+						local travelTime = math.clamp(distance / 18, 0.1, 4.0)
+						local targetCFrame = CFrame.new(targetPosition) * rootPart.CFrame.Rotation
+						
+						activeWalkTween = TweenService:Create(rootPart, TweenInfo.new(travelTime, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
+						activeWalkTween:Play()
+						
+						local tweenFinished = false
+						local connection
+						connection = activeWalkTween.Completed:Connect(function() tweenFinished = true end)
+						
+						while not tweenFinished and farming do
+							if getBattleGui() then
+								if activeWalkTween then activeWalkTween:Cancel() end
+								break
+							end
+							task.wait(0.05)
+						end
+						if connection then connection:Disconnect() end
+					else
+						-- Intelligent Pathfinding Navigation around Walls & Openings
+						local path = PathfindingService:CreatePath({
+							AgentRadius = 2.0,
+							AgentHeight = 5.0,
+							AgentCanJump = true,
+							AgentCanClimb = false
+						})
+						
+						local success, err = pcall(function()
+							path:ComputeAsync(rootPart.Position, targetPosition)
+						end)
+						
+						if success and path.Status == Enum.PathStatus.Success then
+							local waypoints = path:GetWaypoints()
+							for _, waypoint in ipairs(waypoints) do
+								if not farming or getBattleGui() then break end
+								
+								if waypoint.Action == Enum.PathWaypointAction.Jump then
+									humanoid.Jump = true
+								end
+								
+								humanoid:MoveTo(waypoint.Position)
+								
+								local waypointReached = false
+								local moveConn
+								moveConn = humanoid.MoveToFinished:Connect(function(reached)
+									waypointReached = true
+								end)
+								
+								local startTime = tick()
+								while not waypointReached and farming and (tick() - startTime < 3) do
+									if getBattleGui() then break end
+									task.wait(0.05)
+								end
+								if moveConn then moveConn:Disconnect() end
+							end
+						else
+							-- Fallback Direct MoveTo if Pathfinding computation fails
+							humanoid:MoveTo(targetPosition)
+							local reached = false
+							local moveConn
+							moveConn = humanoid.MoveToFinished:Connect(function(isReached)
+								reached = true
+							end)
+							
+							local startTime = tick()
+							while not reached and farming and (tick() - startTime < 6) do
+								if getBattleGui() then break end
+								task.wait(0.05)
+							end
+							if moveConn then moveConn:Disconnect() end
+						end
+					end
+				end
+			end
+		end
+		task.wait(0.2)
+	end
+end
+
+-- ==========================================
+-- UI CONTROLS DEFINITION (RAYFIELD)
+-- ==========================================
+
+-- MAIN TAB
+MainTab:CreateSection("Encounter & Farming")
+
+MainTab:CreateToggle({
+    Name = "AutoFarm Encounter",
+    CurrentValue = false,
+    Flag = "AutoFarmToggle",
+    Callback = function(Value)
+        farming = Value
+		if farming then
+			local character = player.Character
+			local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+			if rootPart then originalLocation = rootPart.CFrame end
+			farmThread = task.spawn(startHunting)
+		else
+			if activeWalkTween then activeWalkTween:Cancel() activeWalkTween = nil end
+			if farmThread then farmThread = nil end
+			task.wait(0.1)
+			if originalLocation and player.Character then
+				local rootPart = player.Character:FindFirstChild("HumanoidRootPart")
+				if rootPart then rootPart.CFrame = originalLocation end
+			end
+		end
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "Use CFrame Tween (OFF = Pathfind Walk)",
+    CurrentValue = true,
+    Flag = "TweenModeToggle",
+    Callback = function(Value)
+        useTweenMovement = Value
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "No Wild Encounters",
+    CurrentValue = false,
+    Flag = "NoWildToggle",
+    Callback = function(Value)
+        noWildEncounters = Value
+		if noWildEncounters then applyGrassFilters() else restoreGrassFilters() end
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "No Trainer Battles (Raise Hip Height to 6.1)",
+    CurrentValue = false,
+    Flag = "NoTrainerToggle",
+    Callback = function(Value)
+        noTrainerBattles = Value
+        local char = player.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            if Value then
+                if not defaultHipHeight then
+                    defaultHipHeight = humanoid.HipHeight
+                end
+                humanoid.HipHeight = 6.1
+            else
+                if defaultHipHeight then
+                    humanoid.HipHeight = defaultHipHeight
+                else
+                    humanoid.HipHeight = 2
+                end
+            end
+        end
+    end,
+})
+
+MainTab:CreateSection("World Actions")
+
+MainTab:CreateButton({
+    Name = "Fetch World Items [Manual]",
+    Callback = function()
+        teleportWorldItems()
+    end,
+})
+
+-- MOVEMENT TAB
+MovementTab:CreateSection("Movement & Physics")
+
+MovementTab:CreateToggle({
+    Name = "Noclip",
+    CurrentValue = false,
+    Flag = "NoclipToggle",
+    Callback = function(Value)
+        noclipEnabled = Value
+    end,
+})
+
+MovementTab:CreateToggle({
+    Name = "Wall Climb to Top",
+    CurrentValue = false,
+    Flag = "ClimbToggle",
+    Callback = function(Value)
+        wallClimbEnabled = Value
+    end,
+})
+
+MovementTab:CreateToggle({
+    Name = "Undetected Fly",
+    CurrentValue = false,
+    Flag = "FlyToggle",
+    Callback = function(Value)
+        flyEnabled = Value
+		local char = player.Character
+		local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+		if humanoid then humanoid.PlatformStand = flyEnabled end
+    end,
+})
+
+MovementTab:CreateToggle({
+    Name = "Show Custom Circle Jump Button",
+    CurrentValue = false,
+    Flag = "CustomJumpGuiToggle",
+    Callback = function(Value)
+        customJumpGuiEnabled = Value
+        jumpScreenGui.Enabled = Value
+    end,
+})
+
+MovementTab:CreateToggle({
+    Name = "High Jump (Vertical Boost on Jump)",
+    CurrentValue = false,
+    Flag = "HighJumpToggle",
+    Callback = function(Value)
+        highJumpEnabled = Value
+    end,
+})
+
+MovementTab:CreateToggle({
+    Name = "Long Jump Distance (Launch on Jump)",
+    CurrentValue = false,
+    Flag = "LongJumpToggle",
+    Callback = function(Value)
+        longJumpEnabled = Value
+    end,
+})
+
+MovementTab:CreateSlider({
+    Name = "Jump / Boost Power",
+    Range = {10, 150},
+    Increment = 5,
+    Suffix = "Power",
+    CurrentValue = 50,
+    Flag = "LongJumpSlider",
+    Callback = function(Value)
+        longJumpPower = Value
+    end,
+})
+
+MovementTab:CreateSlider({
+    Name = "CFrame Velocity Matrix Speed",
+    Range = {0, 100},
+    Increment = 1,
+    Suffix = "Speed",
+    CurrentValue = 0,
+    Flag = "SpeedSlider",
+    Callback = function(Value)
+        currentCFrameSpeed = Value
+    end,
+})
+
+-- UTILITY TAB
+UtilityTab:CreateSection("Route & Navigation")
+
+UtilityTab:CreateToggle({
+    Name = "Pokémon Center Line ESP (Thin Tracer & Distance)",
+    CurrentValue = false,
+    Flag = "RouteEspToggle",
+    Callback = function(Value)
+        routeEspEnabled = Value
+        if not routeEspEnabled then
+            pokecenterDrawingLine.Visible = false
+            pokecenterDrawingText.Visible = false
+
+            local targetPos, dist = getClosestPokecenter()
+            if targetPos then
+                Rayfield:Notify({
+                    Title = "Pokémon Center Found",
+                    Content = string.format("Closest Center is %dm away. Would you like to teleport?", math.floor(dist)),
+                    Duration = 6,
+                    Image = 4483362458,
+                    Actions = {
+                        Ignore = {
+                            Name = "Dismiss",
+                            Callback = function() end
+                        },
+                        Teleport = {
+                            Name = "TP to Pokecenter",
+                            Callback = function()
+                                task.spawn(function()
+                                    local char = player.Character or player.CharacterAdded:Wait()
+                                    local hrp = char:WaitForChild("HumanoidRootPart", 2)
+                                    if hrp then
+                                        hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                                        char:PivotTo(CFrame.new(targetPos + Vector3.new(0, 3, 0)))
+                                    end
+                                end)
+                            end
+                        }
+                    },
+                })
+            else
+                Rayfield:Notify({
+                    Title = "Pokémon Center",
+                    Content = "No Pokémon Center found nearby!",
+                    Duration = 3,
+                    Image = 4483362458,
+                })
+            end
+        end
+    end,
+})
+
+UtilityTab:CreateButton({
+    Name = "Teleport to Nearest Pokémon Center",
+    Callback = function()
+        local targetPos, dist = getClosestPokecenter()
+        if targetPos then
+            local char = player.Character or player.CharacterAdded:Wait()
+            local hrp = char:WaitForChild("HumanoidRootPart", 2)
+            if hrp then
+                hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                char:PivotTo(CFrame.new(targetPos + Vector3.new(0, 3, 0)))
+                Rayfield:Notify({
+                    Title = "Pokémon Center",
+                    Content = string.format("Teleported to Pokémon Center (%dm away)!", math.floor(dist)),
+                    Duration = 3,
+                    Image = 4483362458,
+                })
+            end
+        else
+            Rayfield:Notify({
+                Title = "Pokémon Center",
+                Content = "No Pokémon Center found nearby!",
+                Duration = 3,
+                Image = 4483362458,
+            })
+        end
+    end,
+})
+
+UtilityTab:CreateSection("Interactions & Speed")
+
+UtilityTab:CreateToggle({
+    Name = "Fast Dialogue Text",
+    CurrentValue = false,
+    Flag = "DialogueToggle",
+    Callback = function(Value)
+        dialogueSpeedEnabled = Value
+		if dialogueSpeedEnabled then
+			for _, desc in pairs(playerGui:GetDescendants()) do
+				if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+					table.insert(dialogueConnections, desc:GetPropertyChangedSignal("MaxVisibleGraphemes"):Connect(function()
+						if dialogueSpeedEnabled and desc.MaxVisibleGraphemes < string.len(desc.Text) then
+							desc.MaxVisibleGraphemes = string.len(desc.Text)
+						end
+					end))
+				end
+			end
+		else
+			for _, conn in pairs(dialogueConnections) do if conn then conn:Disconnect() end end
+			dialogueConnections = {}
+		end
+    end,
+})
+
+UtilityTab:CreateSlider({
+    Name = "Dialogue Compression %",
+    Range = {0, 10000},
+    Increment = 250,
+    Suffix = "%",
+    CurrentValue = 10000,
+    Flag = "DialogueSlider",
+    Callback = function(Value)
+        currentDialogueSpeed = Value
+    end,
+})
+
+-- NPC ESP TAB
+NpcEspTab:CreateSection("NPC ESP Configuration (Red)")
+
+NpcEspTab:CreateToggle({
+    Name = "Enable NPC ESP Master",
+    CurrentValue = false,
+    Flag = "NpcEspMasterToggle",
+    Callback = function(Value)
+        npcEspEnabled = Value
+        if not Value then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("Highlight") and obj.Name == "NpcEspHighlight" then
+                    obj:Destroy()
+                end
+            end
+            for _, data in pairs(npcDrawings) do
+                if data.Box then data.Box:Remove() end
+                if data.Line then data.Line:Remove() end
+                if data.InfoText then data.InfoText:Remove() end
+            end
+            npcDrawings = {}
+        end
+    end,
+})
+
+NpcEspTab:CreateToggle({
+    Name = "Red Chams ESP",
+    CurrentValue = false,
+    Flag = "NpcChamsToggle",
+    Callback = function(Value)
+        npcChamsEnabled = Value
+        if not Value then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("Highlight") and obj.Name == "NpcEspHighlight" then
+                    obj:Destroy()
+                end
+            end
+        end
+    end,
+})
+
+NpcEspTab:CreateToggle({
+    Name = "NPC Box ESP",
+    CurrentValue = false,
+    Flag = "NpcBoxToggle",
+    Callback = function(Value)
+        npcBoxEnabled = Value
+    end,
+})
+
+NpcEspTab:CreateToggle({
+    Name = "NPC Line ESP (Tracers)",
+    CurrentValue = false,
+    Flag = "NpcLineToggle",
+    Callback = function(Value)
+        npcLineEnabled = Value
+    end,
+})
+
+NpcEspTab:CreateToggle({
+    Name = "NPC Name & Info Tag",
+    CurrentValue = false,
+    Flag = "NpcInfoToggle",
+    Callback = function(Value)
+        npcInfoEnabled = Value
+    end,
+})
+
+-- PLAYER ESP TAB
+PlayerEspTab:CreateSection("Real Player ESP Configuration (Blue)")
+
+PlayerEspTab:CreateToggle({
+    Name = "Enable Player ESP Master",
+    CurrentValue = false,
+    Flag = "PlayerEspMasterToggle",
+    Callback = function(Value)
+        playerEspEnabled = Value
+        if not Value then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr.Character then
+                    local highlight = plr.Character:FindFirstChild("PlayerEspHighlight")
+                    if highlight then highlight:Destroy() end
+                end
+            end
+            for _, data in pairs(playerDrawings) do
+                if data.Box then data.Box:Remove() end
+                if data.Line then data.Line:Remove() end
+                if data.InfoText then data.InfoText:Remove() end
+            end
+            playerDrawings = {}
+        end
+    end,
+})
+
+PlayerEspTab:CreateToggle({
+    Name = "Blue Chams ESP",
+    CurrentValue = false,
+    Flag = "PlayerChamsToggle",
+    Callback = function(Value)
+        playerChamsEnabled = Value
+        if not Value then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr.Character then
+                    local highlight = plr.Character:FindFirstChild("PlayerEspHighlight")
+                    if highlight then highlight:Destroy() end
+                end
+            end
+        end
+    end,
+})
+
+PlayerEspTab:CreateToggle({
+    Name = "Player Box ESP",
+    CurrentValue = false,
+    Flag = "PlayerBoxToggle",
+    Callback = function(Value)
+        playerBoxEnabled = Value
+    end,
+})
+
+PlayerEspTab:CreateToggle({
+    Name = "Player Line ESP (Tracers)",
+    CurrentValue = false,
+    Flag = "PlayerLineToggle",
+    Callback = function(Value)
+        playerLineEnabled = Value
+    end,
+})
+
+PlayerEspTab:CreateToggle({
+    Name = "Player Info Tag (Rank, Level, HP)",
+    CurrentValue = false,
+    Flag = "PlayerInfoToggle",
+    Callback = function(Value)
+        playerInfoEnabled = Value
+    end,
+})
+
+-- ==========================================
+-- RUNTIME TICK ENGINE CRADLES (HEARTBEAT)
+-- ==========================================
+
+RunService.Stepped:Connect(function()
+	if noclipEnabled and player.Character then
+		for _, part in pairs(player.Character:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+    -- 1. NPC ESP Processing (Red)
+    if npcEspEnabled then
+        local candidateModels = {}
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("Model") and obj ~= player.Character then
+                candidateModels[obj] = true
+            end
+        end
+        
+        for model, _ in pairs(candidateModels) do
+            local humanoid = model:FindFirstChildOfClass("Humanoid")
+            local rootPart = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso")
+            local isPlayerChar = Players:GetPlayerFromCharacter(model) ~= nil
+            
+            if humanoid and rootPart and not isPlayerChar then
+                local espColor = Color3.fromRGB(255, 50, 50)
+                
+                local highlight = model:FindFirstChild("NpcEspHighlight")
+                if npcChamsEnabled then
+                    if not highlight then
+                        highlight = Instance.new("Highlight")
+                        highlight.Name = "NpcEspHighlight"
+                        highlight.Adornee = model
+                        highlight.Parent = model
+                    end
+                    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    highlight.FillColor = espColor
+                    highlight.OutlineColor = Color3.new(1, 1, 1)
+                    highlight.FillTransparency = 0.5
+                    highlight.OutlineTransparency = 0
+                    highlight.Enabled = true
+                else
+                    if highlight then highlight:Destroy() end
+                end
+                
+                if not npcDrawings[model] then
+                    npcDrawings[model] = {
+                        Box = Drawing.new("Square"),
+                        Line = Drawing.new("Line"),
+                        InfoText = Drawing.new("Text")
+                    }
+                    npcDrawings[model].Box.Visible = false
+                    npcDrawings[model].Box.Thickness = 1.5
+                    npcDrawings[model].Box.Filled = false
+                    
+                    npcDrawings[model].Line.Visible = false
+                    npcDrawings[model].Line.Thickness = 1.5
+                    
+                    npcDrawings[model].InfoText.Visible = false
+                    npcDrawings[model].InfoText.Size = 13
+                    npcDrawings[model].InfoText.Center = true
+                    npcDrawings[model].InfoText.Outline = true
+                end
+                
+                local drawings = npcDrawings[model]
+                local vector, onScreen = Camera:WorldToViewportPoint(rootPart.Position)
+                
+                if onScreen then
+                    local head = model:FindFirstChild("Head")
+                    local legPos = rootPart.Position - Vector3.new(0, 3, 0)
+                    local headPos = head and (head.Position + Vector3.new(0, 0.5, 0)) or (rootPart.Position + Vector3.new(0, 3, 0))
+                    
+                    local topPos, topOnScreen = Camera:WorldToViewportPoint(headPos)
+                    local bottomPos, botOnScreen = Camera:WorldToViewportPoint(legPos)
+                    
+                    if topOnScreen or botOnScreen then
+                        local height = math.abs(topPos.Y - bottomPos.Y)
+                        local width = height / 2
+                        
+                        if npcBoxEnabled then
+                            drawings.Box.Size = Vector2.new(width, height)
+                            drawings.Box.Position = Vector2.new(topPos.X - width / 2, topPos.Y)
+                            drawings.Box.Color = espColor
+                            drawings.Box.Visible = true
+                        else
+                            drawings.Box.Visible = false
+                        end
+                        
+                        if npcLineEnabled then
+                            drawings.Line.From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
+                            drawings.Line.To = Vector2.new(topPos.X, topPos.Y)
+                            drawings.Line.Color = espColor
+                            drawings.Line.Visible = true
+                        else
+                            drawings.Line.Visible = false
+                        end
+                        
+                        if npcInfoEnabled then
+                            local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+                            local distance = myRoot and math.floor((rootPart.Position - myRoot.Position).Magnitude) or 0
+                            local healthPercent = math.floor((humanoid.Health / humanoid.MaxHealth) * 100)
+                            
+                            drawings.InfoText.Text = string.format("%s\n[HP: %d%%] [%dm]", model.Name, healthPercent, distance)
+                            drawings.InfoText.Position = Vector2.new(topPos.X, topPos.Y - 35)
+                            drawings.InfoText.Color = Color3.new(1, 1, 1)
+                            drawings.InfoText.Visible = true
+                        else
+                            drawings.InfoText.Visible = false
+                        end
+                    else
+                        drawings.Box.Visible = false
+                        drawings.Line.Visible = false
+                        drawings.InfoText.Visible = false
+                    end
+                else
+                    drawings.Box.Visible = false
+                    drawings.Line.Visible = false
+                    drawings.InfoText.Visible = false
+                end
+            end
+        end
+    else
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("Highlight") and obj.Name == "NpcEspHighlight" then
+                obj:Destroy()
+            end
+        end
+        for _, drawings in pairs(npcDrawings) do
+            if drawings.Box then drawings.Box.Visible = false end
+            if drawings.Line then drawings.Line.Visible = false end
+            if drawings.InfoText then drawings.InfoText.Visible = false end
+        end
+    end
+
+    -- 2. Real Player ESP Processing (Blue)
+    if playerEspEnabled then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= player and plr.Character then
+                local char = plr.Character
+                local humanoid = char:FindFirstChildOfClass("Humanoid")
+                local rootPart = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso")
+                
+                if humanoid and rootPart then
+                    local espColor = Color3.fromRGB(50, 150, 255)
+                    
+                    local highlight = char:FindFirstChild("PlayerEspHighlight")
+                    if playerChamsEnabled then
+                        if not highlight then
+                            highlight = Instance.new("Highlight")
+                            highlight.Name = "PlayerEspHighlight"
+                            highlight.Adornee = char
+                            highlight.Parent = char
+                        end
+                        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                        highlight.FillColor = espColor
+                        highlight.OutlineColor = Color3.new(1, 1, 1)
+                        highlight.FillTransparency = 0.5
+                        highlight.OutlineTransparency = 0
+                        highlight.Enabled = true
+                    else
+                        if highlight then highlight:Destroy() end
+                    end
+                    
+                    if not playerDrawings[plr] then
+                        playerDrawings[plr] = {
+                            Box = Drawing.new("Square"),
+                            Line = Drawing.new("Line"),
+                            InfoText = Drawing.new("Text")
+                        }
+                        playerDrawings[plr].Box.Visible = false
+                        playerDrawings[plr].Box.Thickness = 1.5
+                        playerDrawings[plr].Box.Filled = false
+                        
+                        playerDrawings[plr].Line.Visible = false
+                        playerDrawings[plr].Line.Thickness = 1.5
+                        
+                        playerDrawings[plr].InfoText.Visible = false
+                        playerDrawings[plr].InfoText.Size = 13
+                        playerDrawings[plr].InfoText.Center = true
+                        playerDrawings[plr].InfoText.Outline = true
+                    end
+                    
+                    local drawings = playerDrawings[plr]
+                    local vector, onScreen = Camera:WorldToViewportPoint(rootPart.Position)
+                    
+                    if onScreen then
+                        local head = char:FindFirstChild("Head")
+                        local legPos = rootPart.Position - Vector3.new(0, 3, 0)
+                        local headPos = head and (head.Position + Vector3.new(0, 0.5, 0)) or (rootPart.Position + Vector3.new(0, 3, 0))
+                        
+                        local topPos, topOnScreen = Camera:WorldToViewportPoint(headPos)
+                        local bottomPos, botOnScreen = Camera:WorldToViewportPoint(legPos)
+                        
+                        if topOnScreen or botOnScreen then
+                            local height = math.abs(topPos.Y - bottomPos.Y)
+                            local width = height / 2
+                            
+                            if playerBoxEnabled then
+                                drawings.Box.Size = Vector2.new(width, height)
+                                drawings.Box.Position = Vector2.new(topPos.X - width / 2, topPos.Y)
+                                drawings.Box.Color = espColor
+                                drawings.Box.Visible = true
+                            else
+                                drawings.Box.Visible = false
+                            end
+                            
+                            if playerLineEnabled then
+                                drawings.Line.From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
+                                drawings.Line.To = Vector2.new(topPos.X, topPos.Y)
+                                drawings.Line.Color = espColor
+                                drawings.Line.Visible = true
+                            else
+                                drawings.Line.Visible = false
+                            end
+                            
+                            if playerInfoEnabled then
+                                local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+                                local distance = myRoot and math.floor((rootPart.Position - myRoot.Position).Magnitude) or 0
+                                local healthPercent = math.floor((humanoid.Health / humanoid.MaxHealth) * 100)
+                                
+                                local rankStr = "Trainer"
+                                local stats = plr:FindFirstChild("leaderstats")
+                                if stats then
+                                    for _, stat in pairs(stats:GetChildren()) do
+                                        local nameLower = string.lower(stat.Name)
+                                        if string.find(nameLower, "level") or string.find(nameLower, "rank") or string.find(nameLower, "badge") then
+                                            rankStr = stat.Name .. ": " .. tostring(stat.Value)
+                                            break
+                                        end
+                                    end
+                                end
+                                
+                                drawings.InfoText.Text = string.format("%s (%s)\n[HP: %d%%] [%dm]", plr.Name, rankStr, healthPercent, distance)
+                                drawings.InfoText.Position = Vector2.new(topPos.X, topPos.Y - 45)
+                                drawings.InfoText.Color = Color3.new(1, 1, 1)
+                                drawings.InfoText.Visible = true
+                            else
+                                drawings.InfoText.Visible = false
+                            end
+                        else
+                            drawings.Box.Visible = false
+                            drawings.Line.Visible = false
+                            drawings.InfoText.Visible = false
+                        end
+                    else
+                        drawings.Box.Visible = false
+                        drawings.Line.Visible = false
+                        drawings.InfoText.Visible = false
+                    end
+                end
+            end
+        end
+    else
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then
+                local highlight = plr.Character:FindFirstChild("PlayerEspHighlight")
+                if highlight then highlight:Destroy() end
+            end
+        end
+        for _, drawings in pairs(playerDrawings) do
+            if drawings.Box then drawings.Box.Visible = false end
+            if drawings.Line then drawings.Line.Visible = false end
+            if drawings.InfoText then drawings.InfoText.Visible = false end
+        end
+    end
+
+    -- 3. Pokémon Center Thin Line ESP Rendering Logic
+    if routeEspEnabled then
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local bestTargetPos, shortestDist = getClosestPokecenter()
+
+            if bestTargetPos then
+                local vector, onScreen = Camera:WorldToViewportPoint(bestTargetPos)
+                if onScreen then
+                    pokecenterDrawingLine.From = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
+                    pokecenterDrawingLine.To = Vector2.new(vector.X, vector.Y)
+                    pokecenterDrawingLine.Visible = true
+
+                    pokecenterDrawingText.Text = string.format("[Pokémon Center] [%dm]", math.floor(shortestDist))
+                    pokecenterDrawingText.Position = Vector2.new(vector.X, vector.Y - 20)
+                    pokecenterDrawingText.Visible = true
+                else
+                    pokecenterDrawingLine.Visible = false
+                    pokecenterDrawingText.Visible = false
+                end
+            else
+                pokecenterDrawingLine.Visible = false
+                pokecenterDrawingText.Visible = false
+            end
+        end
+    else
+        pokecenterDrawingLine.Visible = false
+        pokecenterDrawingText.Visible = false
+    end
+end)
+
+RunService.Heartbeat:Connect(function(deltaTime)
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid then return end
+
+	if flyEnabled then
+		hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+		if humanoid.MoveDirection.Magnitude > 0 then
+			local camera = workspace.CurrentCamera
+			local forwardDir = camera.CFrame.LookVector
+			local rightDir = camera.CFrame.RightVector
+			
+			local flatLook = Vector3.new(forwardDir.X, 0, forwardDir.Z).Unit
+			local flatRight = Vector3.new(rightDir.X, 0, rightDir.Z).Unit
+			
+			local joystickForward = humanoid.MoveDirection:Dot(flatLook)
+			local joystickRight = humanoid.MoveDirection:Dot(flatRight)
+			
+			local flyVector = (forwardDir * joystickForward) + (rightDir * joystickRight)
+			local activeSpeed = currentCFrameSpeed > 0 and currentCFrameSpeed or 45
+			hrp.CFrame = hrp.CFrame + (flyVector * (activeSpeed * deltaTime))
+		end
+		return
+	end
+
+	if triggerCustomJump then
+		triggerCustomJump = false
+		if highJumpEnabled or longJumpEnabled then
+			local curVel = hrp.AssemblyLinearVelocity
+			local upPower = highJumpEnabled and (longJumpPower * 1.2) or 50
+			local moveDir = humanoid.MoveDirection.Magnitude > 0 and humanoid.MoveDirection.Unit or hrp.CFrame.LookVector
+			
+			if longJumpEnabled then
+				local horizPower = longJumpPower * 1.2
+				hrp.AssemblyLinearVelocity = Vector3.new(moveDir.X * horizPower, upPower, moveDir.Z * horizPower)
+			else
+				hrp.AssemblyLinearVelocity = Vector3.new(curVel.X, upPower, curVel.Z)
+			end
+		end
+	end
+
+	if currentCFrameSpeed > 0 and humanoid.MoveDirection.Magnitude > 0 then
+		hrp.CFrame = hrp.CFrame + (humanoid.MoveDirection * (currentCFrameSpeed * deltaTime))
+	end
+
+	if wallClimbEnabled and humanoid.MoveDirection.Magnitude > 0 then
+		local moveDir = humanoid.MoveDirection
+		local raycastParams = RaycastParams.new()
+		raycastParams.FilterDescendantsInstances = {char, localCache}
+		raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+		
+		local forwardHit = workspace:Raycast(hrp.Position, moveDir * 2.5, raycastParams)
+		if forwardHit and forwardHit.Instance and forwardHit.Instance.CanCollide then
+			local skyStartPos = forwardHit.Position + Vector3.new(0, 150, 0) + (moveDir * 1.5)
+			local downHit = workspace:Raycast(skyStartPos, Vector3.new(0, -155, 0), raycastParams)
+			
+			if downHit then
+				hrp.CFrame = CFrame.new(downHit.Position + Vector3.new(0, 3, 0), hrp.CFrame.LookVector)
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(1)
+		if noWildEncounters then applyGrassFilters() else restoreGrassFilters() end
+	end
+end)
+
+Rayfield:LoadConfiguration()
